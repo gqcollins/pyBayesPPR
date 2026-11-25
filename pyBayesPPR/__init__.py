@@ -2,7 +2,7 @@
 A python package for Bayesian Projection Pursuit Regression
 
 """
-__all__ = ["bppr", "bpprModel"]
+__all__ = ["bppr", "bppr_sampler", "bppr_resume", "bpprModel", "bpprSampler"]
 
 __version__ = "1.0.3"
 

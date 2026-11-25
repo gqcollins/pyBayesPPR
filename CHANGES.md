@@ -1,3 +1,10 @@
+# pyBayesPPR (development version)
+* `bppr_sampler()` / `bpprSampler`: an updatable chain (`step`, `set_y`,
+  `save`, `to_model`). `bppr()` runs on it and gives identical draws.
+* `bppr(keep_sampler=True)` and new `bppr_resume(model, y=None, ...)`.
+* Fitted models keep the adapted proposal weights (`w_n_act`, `w_feat`).
+* New options `intercept`, `s2_shape`, `s2_rate`, `s2_fixed`.
+
 # pyBayesPPR 1.0.3
 * bugfixes
 

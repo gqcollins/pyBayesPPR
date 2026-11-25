@@ -8,6 +8,8 @@ from scipy.special import comb, betaln
 from scipy import stats
 from itertools import combinations, chain
 import time
+import copy
+from types import SimpleNamespace
 from warnings import warn
 import matplotlib.pyplot as plt
     
@@ -230,13 +232,22 @@ def get_log_mh_bd(n_ridge_prop, n_quant_prop, n_ridge_max):
     return alpha0
 
 class qf_info:
-    def __init__(self, BtB, Bty):
-        """Get the quadratic form y'B solve(B'B) B'y, as well as least squares coefs and cholesky of B'B"""
+    def __init__(self, BtB, Bty, intercept=True):
+        """Get the quadratic form y'B solve(B'B) B'y, as well as least squares coefs and cholesky of B'B.
+        qf is None if B'B is singular or badly conditioned. With an intercept, the first pivot (the
+        intercept's) is left out of the conditioning check. An empty basis is the zero model."""
         self.dim = None
         self.chol = None
         self.ls_est = None
         self.qf = None
-        
+
+        if len(Bty) == 0:
+            self.dim = 0
+            self.chol = np.zeros((0, 0))
+            self.ls_est = np.zeros(0)
+            self.qf = 0.0
+            return
+
         try:
             chol_BtB = sp.linalg.cholesky(BtB, lower=False)  # might be a better way to do this with sp.linalg.cho_factor
         except (np.linalg.LinAlgError, ValueError):
@@ -244,7 +255,8 @@ class qf_info:
         d = np.diag(chol_BtB)
         dim = len(d)
         if dim > 1:
-            if np.max(d[1:]) / np.min(d) > 1e3:
+            d_check = d[1:] if intercept else d
+            if np.max(d_check) / np.min(d) > 1e3:
                 return
         
         self.dim = dim
@@ -254,16 +266,38 @@ class qf_info:
         return
     
     def get_inv_chol(self):
-        self.inv_chol = sp.linalg.solve_triangular(self.chol, np.identity(self.dim))
+        if self.dim == 0:
+            self.inv_chol = np.zeros((0, 0))
+        else:
+            self.inv_chol = sp.linalg.solve_triangular(self.chol, np.identity(self.dim))
+        return
+
+    def update_y(self, Bty):
+        """Recompute the least squares coefs and quadratic form for a new B'y, reusing the Cholesky
+        factor (and its inverse), which depend only on the basis"""
+        if self.dim == 0:
+            self.ls_est = np.zeros(0)
+            self.qf = 0.0
+            return
+        self.ls_est = sp.linalg.solve_triangular(self.chol, sp.linalg.solve_triangular(self.chol, Bty, trans=1))
+        self.qf = Bty.T @ self.ls_est
         return
         
     
 class bpprPrior:
     def __init__(self, n_ridge_mean, n_ridge_max, n_act_max, df_spline,
                  prob_relu, prior_coefs, shape_var_coefs, scale_var_coefs,
-                 n_dat_min
-                 ):    
+                 n_dat_min, intercept=True, s2_shape=0.0, s2_rate=0.0, s2_fixed=None
+                 ):
         assert prior_coefs in ['zs', 'flat'], "prior_coefs must be either 'zs' or 'flat'"
+        assert intercept in (True, False), "intercept must be True or False"
+        assert s2_shape >= 0 and s2_rate >= 0, "s2_shape and s2_rate must be non-negative"
+        assert s2_fixed is None or s2_fixed > 0, "s2_fixed must be None or positive"
+        self.intercept = bool(intercept)
+        self.s2_shape = s2_shape
+        self.s2_rate = s2_rate
+        self.s2_fixed = s2_fixed
+        self.jeffreys = (s2_shape == 0 and s2_rate == 0)  # the improper 1/s2 prior
         self.n_ridge_mean = n_ridge_mean
         self.n_ridge_max = n_ridge_max
         self.n_act_max = n_act_max
@@ -304,12 +338,36 @@ class bpprPrior:
             self.n_ridge_max = int(min(150, np.floor(data.n/self.df_spline) - 2))
         assert self.n_ridge_max > 0, 'n_ridge_max <= 0. If n_ridge_max was set by default, df_spline is too large compared to the sample size.'
         return
+
+    def log_ml_ratio(self, sse_prop, sse, n):
+        """Log ratio of marginal likelihoods (coefficients and, unless fixed, the residual variance
+        integrated out) between residual sums of squares sse_prop and sse"""
+        if self.s2_fixed is not None:
+            return -(sse_prop - sse) / (2 * self.s2_fixed)
+        if self.jeffreys:
+            return -n/2 * (np.log(sse_prop) - np.log(sse))
+        return -(n/2 + self.s2_shape) * (np.log(self.s2_rate + sse_prop/2) - np.log(self.s2_rate + sse/2))
+
+    def centre(self, B):
+        """Without an intercept each ridge's basis is centred at its training means"""
+        if self.intercept:
+            return B, None
+        mn = np.mean(B, axis=0)
+        return B - mn, mn
         
     
 class bpprData:
     def __init__(self, X, y):
         self.X = np.asarray(X, dtype=float).copy()
         self.y = np.asarray(y, dtype=float).copy()
+        return
+
+    def set_y(self, y):
+        y = np.asarray(y, dtype=float).copy()
+        assert y.shape == (self.n,), 'y must have length equal to the number of rows of X'
+        assert not np.any(np.isnan(y)), 'y must not contain missing values'
+        self.y = y
+        self.ssy = self.y.T @ self.y
         return
 
     def summarize(self, prior):
@@ -453,6 +511,7 @@ class bpprBirthProposal:
                 self.knots = [np.nan]
                 self.ridge_basis = self.proj[:, None].copy()
                 self.n_basis = 1
+        self.ridge_basis, self.basis_mn = prior.centre(self.ridge_basis)
 
         # inner product of proposed new basis functions
         self.PtP = self.ridge_basis.T @ self.ridge_basis
@@ -466,7 +525,7 @@ class bpprBirthProposal:
     
     def get_log_mh(self, state, data, prior):
         self.qf_info = qf_info(state.BtB[:(state.n_basis_total + self.n_basis), :(state.n_basis_total + self.n_basis)],
-                               state.Bty[:(state.n_basis_total + self.n_basis)])
+                               state.Bty[:(state.n_basis_total + self.n_basis)], prior.intercept)
 
         self.log_mh = None
         if self.qf_info.qf is not None:
@@ -478,7 +537,7 @@ class bpprBirthProposal:
                 # Compute the acceptance probability
                 self.log_mh = (
                     state.log_mh_bd - self.log_mh_bd + state.log_mh_act_feat + # Adjustment for probability of birth proposal
-                    -data.n/2 * (np.log(self.sse) - np.log(state.sse)) + # Part of the marginal likelihood
+                    prior.log_ml_ratio(self.sse, state.sse, data.n) + # Part of the marginal likelihood
                     np.log(prior.n_ridge_mean/(state.n_ridge + 1)) # Prior and proposal distribution
                     )
                 if prior.prior_coefs == 'zs':
@@ -517,7 +576,7 @@ class bpprDeathProposal:
     
     def get_log_mh(self, state, data, prior):
         self.qf_info = qf_info(state.BtB[np.ix_(self.idx_basis, self.idx_basis)],
-                               state.Bty[self.idx_basis])
+                               state.Bty[self.idx_basis], prior.intercept)
         
         self.log_mh = None
         if self.qf_info.qf is not None:
@@ -529,7 +588,7 @@ class bpprDeathProposal:
 
                 # Compute acceptance probability
                 self.log_mh = (state.log_mh_bd - self.log_mh_bd + state.log_mh_act_feat + # Adjustment for probability of death proposal
-                               -data.n/2 * (np.log(self.sse) - np.log(state.sse)) + # Part of the marginal likelihood
+                               prior.log_ml_ratio(self.sse, state.sse, data.n) + # Part of the marginal likelihood
                                np.log(state.n_ridge/prior.n_ridge_mean) # Prior and proposal distribution
                                )
                 
@@ -570,6 +629,7 @@ class bpprChangeProposal:
         else:
             self.knots = [np.nan]
             self.ridge_basis = self.proj[:, None].copy()
+        self.ridge_basis, self.basis_mn = prior.centre(self.ridge_basis)
 
         # inner product of proposed new basis functions
         PtP = self.ridge_basis.T @ self.ridge_basis
@@ -586,7 +646,7 @@ class bpprChangeProposal:
         return
     
     def get_log_mh(self, state, data, prior):
-        self.qf_info = qf_info(self.BtB, self.Bty)
+        self.qf_info = qf_info(self.BtB, self.Bty, prior.intercept)
         
         self.log_mh = None
         if self.qf_info.qf is not None:
@@ -594,12 +654,13 @@ class bpprChangeProposal:
                 self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
 
                 # Compute the acceptance probability
-                self.log_mh = -data.n/2 * (np.log(self.sse) - np.log(state.sse))  # Marginal Likelihood
+                self.log_mh = prior.log_ml_ratio(self.sse, state.sse, data.n)  # Marginal Likelihood
         return
     
     
 class bpprState:
-    def __init__(self, data, prior, specs):
+    def __init__(self, data, prior, specs, s2_init=1.0):
+        n_int = 1 if prior.intercept else 0
         # Current value of parameters
         self.n_ridge = 0  # Number of ridge functions
         self.n_act = np.zeros(prior.n_ridge_max, dtype=int) # Number of active features for jth ridge function
@@ -607,8 +668,10 @@ class bpprState:
         self.proj_dir = np.zeros([prior.n_ridge_max, prior.n_act_max])  # Ridge directions
         self.knots = np.zeros([prior.n_ridge_max, prior.df_spline + 2]) # Location of knots for nsplines
         self.coefs = np.zeros([prior.df_spline * prior.n_ridge_max + 1]) # Basis coefficients
-        self.coefs[0] = np.mean(data.y)
-        self.s2 = 1.0 # Error variance
+        if prior.intercept:
+            self.coefs[0] = np.mean(data.y)
+        self.s2 = s2_init if prior.s2_fixed is None else prior.s2_fixed # Error variance
+        self.basis_mn = np.zeros([prior.n_ridge_max, prior.df_spline]) # Column means of centred bases (no intercept)
         if prior.prior_coefs == 'zs':
             self.var_coefs = prior.scale_var_coefs / prior.shape_var_coefs
             self.c_var_coefs = self.var_coefs / (self.var_coefs + 1.0)
@@ -617,25 +680,27 @@ class bpprState:
             self.c_var_coefs = 1.0        
            
         # Other things to track
-        self.n_basis_ridge = [1] # Number of basis functions in each ridge function (first ridge function is the intercept)
+        self.n_basis_ridge = [n_int] # Number of basis functions in each ridge function (first segment is the intercept, empty without one)
         self.n_basis_total = np.sum(self.n_basis_ridge)
         self.ridge_type = []
         self.idx_ridge_quant = []  # which ridge functions are quantitative?
         self.n_quant = 0  # how many ridge functions are quantitative?
-        self.basis_mat = np.ones((data.n, 1))  # Current basis matrix
-        self.basis_idx = [slice(0,1)]  # Current indices of segments of basis functions
+        self.basis_mat = np.ones((data.n, n_int))  # Current basis matrix
+        self.basis_idx = [slice(0, n_int)]  # Current indices of segments of basis functions
         self.BtB = np.zeros((prior.n_ridge_max * prior.df_spline + 1,
                              prior.n_ridge_max * prior.df_spline + 1))
         self.BtB[:self.n_basis_total, :self.n_basis_total] = self.basis_mat.T @ self.basis_mat
         self.Bty = np.zeros(prior.n_ridge_max * prior.df_spline + 1)
         self.Bty[:self.n_basis_total] = self.basis_mat.T @ data.y
         self.qf_info = qf_info(self.BtB[:self.n_basis_total, :self.n_basis_total],
-                               self.Bty[:self.n_basis_total])
+                               self.Bty[:self.n_basis_total], prior.intercept)
         self.qf_info.get_inv_chol()
 
         self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
         self.log_mh_bd = 0.0
         self.log_mh_act_feat = 0.0
+        self.n_prop = 0
+        self.n_acc = 0
         
         self.idx = 0
         if specs.n_adapt > 0:
@@ -650,13 +715,102 @@ class bpprState:
         self.w_feat = specs.w_feat.copy()
         self.w_feat_norm = self.w_feat / np.sum(self.w_feat)
         return
-    
+
+    def set_phase(self, specs):
+        if specs.n_adapt > 0:
+            self.phase = 'adapt'
+        elif specs.n_burn > 0:
+            self.phase = 'burn'
+        else:
+            self.phase = 'post-burn'
+        return
+
+    def set_y(self, data, y):
+        """Replace the response. Only B'y and the quantities derived from it change, so the basis
+        is not rebuilt."""
+        data.set_y(y)
+        K = self.n_basis_total
+        self.Bty[:K] = self.basis_mat.T @ data.y
+        self.qf_info.update_y(self.Bty[:K])
+        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        return
+
+    def load_draw(self, data, prior, draw, w_n_act=None, w_feat=None):
+        """Set the chain to a saved draw (as from snapshot()), rebuilding its basis"""
+        n_int = 1 if prior.intercept else 0
+        self.n_ridge = int(draw.n_ridge)
+        self.n_act = draw.n_act.copy()
+        self.feat = draw.feat.copy()
+        self.proj_dir = draw.proj_dir.copy()
+        self.knots = draw.knots.copy()
+        self.coefs = draw.coefs.copy()
+        if prior.s2_fixed is None:
+            self.s2 = draw.s2
+        if prior.prior_coefs == 'zs':
+            self.var_coefs = draw.var_coefs
+            self.c_var_coefs = self.var_coefs / (self.var_coefs + 1.0)
+        self.ridge_type = list(draw.ridge_type)
+        self.n_basis_ridge = [n_int]
+        self.basis_idx = [slice(0, n_int)]
+        self.idx_ridge_quant = []
+        blocks = [np.ones((data.n, n_int))]
+        for j in range(self.n_ridge):
+            n_act = self.n_act[j]
+            feat = self.feat[j, :n_act]
+            if self.ridge_type[j] == 'cont':
+                B = get_mns_basis(data.X_st[:, feat] @ self.proj_dir[j, :n_act], self.knots[j])
+            elif self.ridge_type[j] == 'disc':
+                B = (data.X_st[:, feat] @ self.proj_dir[j, :n_act])[:, None]
+            else:
+                B = get_cat_basis(data.X_st[:, feat])
+            B, mn = prior.centre(B)
+            if mn is not None:
+                self.basis_mn[j, :len(mn)] = mn
+            if self.ridge_type[j] != 'cat':
+                self.idx_ridge_quant.append(j)
+            start = self.basis_idx[-1].stop
+            self.basis_idx.append(slice(start, start + B.shape[1]))
+            self.n_basis_ridge.append(B.shape[1])
+            blocks.append(B)
+        self.n_quant = len(self.idx_ridge_quant)
+        self.basis_mat = np.hstack(blocks)
+        self.n_basis_total = int(np.sum(self.n_basis_ridge))
+        K = self.n_basis_total
+        self.BtB[:K, :K] = self.basis_mat.T @ self.basis_mat
+        self.Bty[:K] = self.basis_mat.T @ data.y
+        self.qf_info = qf_info(self.BtB[:K, :K], self.Bty[:K], prior.intercept)
+        assert self.qf_info.qf is not None, 'the basis of the saved draw is singular or badly conditioned'
+        self.qf_info.get_inv_chol()
+        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        self.log_mh_bd = get_log_mh_bd(self.n_ridge, self.n_quant, prior.n_ridge_max) if self.n_ridge > 0 else 0.0
+        if w_n_act is not None:
+            self.w_n_act = np.asarray(w_n_act, dtype=float).copy()
+            self.w_n_act_norm = self.w_n_act / np.sum(self.w_n_act)
+        if w_feat is not None:
+            self.w_feat = np.asarray(w_feat, dtype=float).copy()
+            self.w_feat_norm = self.w_feat / np.sum(self.w_feat)
+        return
+
+    def snapshot(self):
+        """Copy of the current parameters, in the form written to bpprSamples"""
+        return SimpleNamespace(n_ridge=self.n_ridge, ridge_type=self.ridge_type.copy(),
+                               n_act=self.n_act.copy(), feat=self.feat.copy(),
+                               proj_dir=self.proj_dir.copy(), knots=self.knots.copy(),
+                               coefs=self.coefs.copy(), s2=self.s2, var_coefs=self.var_coefs,
+                               basis_mn=self.basis_mn.copy(), idx=None)
+
+    def fitted(self):
+        """Current mean function at the training inputs"""
+        return self.basis_mat @ self.coefs[:self.n_basis_total]
+
     def acceptBirth(self, prop, adapt_act_feat):
         self.n_ridge += 1
         self.n_act[prop.idx_ridge] = prop.n_act
         self.feat[prop.idx_ridge, :prop.n_act] = prop.feat.copy()
         self.knots[prop.idx_ridge, :] = prop.knots.copy()
         self.proj_dir[prop.idx_ridge, :prop.n_act] = prop.proj_dir.copy()
+        if prop.basis_mn is not None:
+            self.basis_mn[prop.idx_ridge, :prop.n_basis] = prop.basis_mn
 
         if prop.ridge_type != 'cat':
             self.idx_ridge_quant.append(prop.idx_ridge)
@@ -704,6 +858,7 @@ class bpprState:
             self.feat[j] = self.feat[j + 1].copy()
             self.knots[j] = self.knots[j + 1].copy()
             self.proj_dir[j] = self.proj_dir[j + 1].copy()
+            self.basis_mn[j] = self.basis_mn[j + 1].copy()
             self.basis_idx[j + 1] = slice(self.basis_idx[j + 2].start - self.n_basis_ridge[prop.idx_ridge + 1],
                                           self.basis_idx[j + 2].stop - self.n_basis_ridge[prop.idx_ridge + 1]
                                           )
@@ -728,6 +883,8 @@ class bpprState:
     def acceptChange(self, prop):
         self.knots[prop.idx_ridge, :] = prop.knots.copy()
         self.proj_dir[prop.idx_ridge, :prop.n_act] = prop.proj_dir.copy()
+        if prop.basis_mn is not None:
+            self.basis_mn[prop.idx_ridge, :len(prop.basis_mn)] = prop.basis_mn
 
         self.BtB[:self.n_basis_total, :self.n_basis_total] = prop.BtB.copy()
         self.Bty[:self.n_basis_total] = prop.Bty.copy()
@@ -739,8 +896,13 @@ class bpprState:
         self.sse = prop.sse
         return
     
-    def sampleSDResid(self, data):
-        self.s2 = 1/np.random.gamma(data.n/2, 2/self.sse)
+    def sampleSDResid(self, data, prior):
+        if prior.s2_fixed is not None:
+            self.s2 = prior.s2_fixed
+        elif prior.jeffreys:
+            self.s2 = 1/np.random.gamma(data.n/2, 2/self.sse)
+        else:
+            self.s2 = 1/np.random.gamma(prior.s2_shape + data.n/2, 1/(prior.s2_rate + self.sse/2))
         return
     
     def sampleCoefs(self):
@@ -760,7 +922,12 @@ class bpprState:
         self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
         return
     
-    def update(self, data, prior, specs):
+    def update(self, data, prior, specs, sample_params=None):
+        """One RJMCMC move, then (if sample_params; by default outside the adapt phase) Gibbs draws
+        of the residual variance, coefficients and their prior variance"""
+        if sample_params is None:
+            sample_params = self.phase != 'adapt'
+        n_acc = self.n_acc
         move_type = get_move_type(self.n_ridge, self.n_quant, prior.n_ridge_max)
         
         if move_type == 'birth':  
@@ -779,6 +946,7 @@ class bpprState:
                 if prop.log_mh is not None:
                     if np.log(np.random.uniform()) < prop.log_mh:
                         self.acceptBirth(prop, specs.adapt_act_feat)
+                        self.n_acc += 1
     
         elif move_type == 'death':  # Death step
             # Generate death proposal
@@ -790,6 +958,7 @@ class bpprState:
             if prop.log_mh is not None:
                 if np.log(np.random.uniform()) < prop.log_mh:
                     self.acceptDeath(prop, specs.adapt_act_feat)
+                    self.n_acc += 1
     
         else:  # Change Step
             # Generate change proposal
@@ -801,9 +970,13 @@ class bpprState:
                 if prop.log_mh is not None:
                     if np.log(np.random.uniform()) < prop.log_mh:
                         self.acceptChange(prop)
-    
-        if self.phase != 'adapt':
-            self.sampleSDResid(data)
+                        self.n_acc += 1
+        self.n_prop += 1
+
+        if sample_params:
+            if getattr(self.qf_info, 'inv_chol', None) is None:
+                self.qf_info.get_inv_chol()
+            self.sampleSDResid(data, prior)
     
             self.sampleCoefs()
     
@@ -826,7 +999,11 @@ class bpprSamples:
             self.var_coefs = np.zeros(specs.n_keep)
         elif prior.prior_coefs == 'flat':
             self.var_coefs = None
-            
+        if prior.intercept:
+            self.basis_mn = None
+        else:
+            self.basis_mn = np.zeros([specs.n_keep, prior.n_ridge_max, prior.df_spline])
+
         if state0 is not None:
             self.writeState(state0)
         return
@@ -842,7 +1019,78 @@ class bpprSamples:
         self.s2[state.idx] = state.s2
         if self.var_coefs is not None:
             self.var_coefs[state.idx] = state.var_coefs
+        if self.basis_mn is not None:
+            self.basis_mn[state.idx] = state.basis_mn.copy()
         return
+
+    def draw(self, k):
+        """Draw k as a state snapshot"""
+        return SimpleNamespace(n_ridge=self.n_ridge[k], ridge_type=list(self.ridge_type[k]),
+                               n_act=self.n_act[k].copy(), feat=self.feat[k].copy(),
+                               proj_dir=self.proj_dir[k].copy(), knots=self.knots[k].copy(),
+                               coefs=self.coefs[k].copy(), s2=self.s2[k],
+                               var_coefs=None if self.var_coefs is None else self.var_coefs[k],
+                               idx=None)
+
+
+class bpprSampler:
+    """A persistent BayesPPR chain that can be advanced a few iterations at a time, with a response
+    that may change between calls (for BayesPPR as one block of a larger Gibbs sampler). Replacing
+    the response with set_y() costs O(nK) for K basis functions and does not rebuild the basis."""
+    def __init__(self, data, prior, specs, state):
+        self.data = data
+        self.prior = prior
+        self.specs = specs
+        self.state = state
+        self.draws = []
+        return
+
+    def set_y(self, y):
+        """Replace the response"""
+        self.state.set_y(self.data, y)
+        return self
+
+    def step(self, k=1, sample_params=True):
+        """k RJMCMC iterations, each followed (if sample_params) by Gibbs draws of the parameters"""
+        for _ in range(k):
+            self.state.update(self.data, self.prior, self.specs, sample_params)
+        return self
+
+    def fitted(self):
+        """Current mean function at the training inputs"""
+        return self.state.fitted()
+
+    def s2(self):
+        """Current residual variance"""
+        return self.state.s2
+
+    def accept_rate(self):
+        return self.state.n_acc / max(self.state.n_prop, 1)
+
+    def save(self):
+        """Store the current parameters as a draw"""
+        self.draws.append(self.state.snapshot())
+        return self
+
+    def n_saved(self):
+        return len(self.draws)
+
+    def clear_saved(self):
+        self.draws = []
+        return self
+
+    def to_model(self):
+        """The stored draws as a bpprModel"""
+        specs = copy.copy(self.specs)
+        specs.n_keep = len(self.draws)
+        samples = bpprSamples(self.prior, specs)
+        for k, d in enumerate(self.draws):
+            d.idx = k
+            samples.writeState(d)
+        model = bpprModel(copy.copy(self.data), self.prior, specs, samples)
+        model.w_n_act = self.state.w_n_act.copy()
+        model.w_feat = self.state.w_feat.copy()
+        return model
 
 
 class bpprModel:
@@ -853,6 +1101,9 @@ class bpprModel:
         self.prior = prior
         self.specs = specs
         self.samples = samples
+        self.sampler = None  # the live chain, with bppr(keep_sampler=True)
+        self.w_n_act = specs.w_n_act  # adapted proposal weights at the end of the chain
+        self.w_feat = specs.w_feat
         return
 
     def predict(self, newdata, mcmc_use=None):
@@ -869,15 +1120,17 @@ class bpprModel:
             assert mcmc_use.min() >= 0 and mcmc_use.max() < self.specs.n_keep, "invalid 'mcmc_use'"
         n_use = len(mcmc_use)
 
+        intercept = getattr(self.prior, 'intercept', True)
+        n_int = 1 if intercept else 0
         ridge_basis = [None] * max(int(np.max(self.samples.n_ridge)), 1)
         preds = np.zeros((n_use, n))
         for i in range(n_use):
             idx = mcmc_use[i]
             idx_prev = mcmc_use[i-1]
-            preds[i] = self.samples.coefs[idx, 0]
+            preds[i] = self.samples.coefs[idx, 0] if intercept else 0.0
             calc_all_bases = (i == 0) or (self.samples.n_ridge[idx] != self.samples.n_ridge[idx_prev])
             if self.samples.n_ridge[idx] > 0:
-                basis_idx = slice(0, 1)
+                basis_idx = slice(0, n_int)
                 for j in range(self.samples.n_ridge[idx]):
                     ridge_type = self.samples.ridge_type[idx][j]
                     n_act = self.samples.n_act[idx][j]
@@ -911,7 +1164,11 @@ class bpprModel:
                             else:  # some discrete quantitative features in this basis
                                 ridge_basis[j] = (newdata_s[:, feat] @ proj_dir)[:, None]
                     # Add predictions for jth basis function
-                    preds[i] += ridge_basis[j] @ self.samples.coefs[idx, basis_idx]
+                    if intercept:
+                        preds[i] += ridge_basis[j] @ self.samples.coefs[idx, basis_idx]
+                    else:
+                        nb = basis_idx.stop - basis_idx.start
+                        preds[i] += (ridge_basis[j] - self.samples.basis_mn[idx, j, :nb]) @ self.samples.coefs[idx, basis_idx]
 
         return preds
     
@@ -1230,30 +1487,65 @@ def bppr(X, y, n_ridge_mean=10.0, n_ridge_max=None, n_act_max=None,
          df_spline=4, prob_relu=2/3, prior_coefs="zs", shape_var_coefs=None,
          scale_var_coefs=None, n_dat_min=None, scale_proj_dir_prop=None,
          adapt_act_feat=True, w_n_act=None, w_feat=None, n_post=1000,
-         n_burn=9000, n_adapt=0, n_thin=1, silent=False):
-    
-    t0 = time.time()
+         n_burn=9000, n_adapt=0, n_thin=1, silent=False, intercept=True,
+         s2_shape=0.0, s2_rate=0.0, s2_fixed=None, keep_sampler=False):
+    """Fit a BayesPPR model by RJMCMC.
 
-    
+    intercept=False drops the intercept and centres every ridge function's basis at its training
+    means, so each draw of f averages zero over the training inputs. s2_shape, s2_rate give an
+    inverse-gamma prior on the residual variance (0, 0 is the improper 1/s2 prior), and s2_fixed
+    fixes it. With keep_sampler=True the model keeps the live chain in model.sampler, which
+    bppr_resume() continues without rebuilding it."""
+    sampler = bppr_sampler(X, y, n_ridge_mean=n_ridge_mean, n_ridge_max=n_ridge_max, n_act_max=n_act_max,
+                           df_spline=df_spline, prob_relu=prob_relu, prior_coefs=prior_coefs,
+                           shape_var_coefs=shape_var_coefs, scale_var_coefs=scale_var_coefs,
+                           n_dat_min=n_dat_min, scale_proj_dir_prop=scale_proj_dir_prop,
+                           adapt_act_feat=adapt_act_feat, w_n_act=w_n_act, w_feat=w_feat,
+                           n_post=n_post, n_burn=n_burn, n_adapt=n_adapt, n_thin=n_thin,
+                           intercept=intercept, s2_shape=s2_shape, s2_rate=s2_rate, s2_fixed=s2_fixed)
+    _run_chain(sampler, silent)
+    model = sampler.to_model()
+    if keep_sampler:
+        model.sampler = sampler
+    return model
+
+
+def bppr_sampler(X, y, n_ridge_mean=10.0, n_ridge_max=None, n_act_max=None,
+                 df_spline=4, prob_relu=2/3, prior_coefs="zs", shape_var_coefs=None,
+                 scale_var_coefs=None, n_dat_min=None, scale_proj_dir_prop=None,
+                 adapt_act_feat=True, w_n_act=None, w_feat=None, intercept=True,
+                 s2_shape=0.0, s2_rate=0.0, s2_fixed=None, s2_init=1.0,
+                 n_post=1, n_burn=0, n_adapt=0, n_thin=1):
+    """Set up an updatable BayesPPR chain (a bpprSampler) at its initial state, without running it.
+    Advance it with step(), replace the response with set_y(), store draws with save() and get a
+    bpprModel of the stored draws with to_model(). n_post, n_burn, n_adapt and n_thin are only
+    used by bppr()."""
     # Organize input into data, prior, and specs
     data = bpprData(X, y)
     prior = bpprPrior(n_ridge_mean, n_ridge_max, n_act_max, df_spline,
                       prob_relu, prior_coefs, shape_var_coefs, scale_var_coefs,
-                      n_dat_min)
+                      n_dat_min, intercept, s2_shape, s2_rate, s2_fixed)
     specs = bpprSpecs(n_post, n_burn, n_adapt, n_thin, w_n_act, w_feat,
                       adapt_act_feat, scale_proj_dir_prop)
-    
+
     # Pre-processing
     data.summarize(prior)
     prior.calibrate(data)
     specs.calibrate(data, prior)
-    
+
     # Initialize the state of the Markov Chain
-    state = bpprState(data, prior, specs)
-    
-    # Initialize the posterior samples
-    samples = bpprSamples(prior, specs, state)
-        
+    state = bpprState(data, prior, specs, s2_init)
+    return bpprSampler(data, prior, specs, state)
+
+
+def _run_chain(sampler, silent):
+    """Run sampler.specs.n_draws iterations, storing every n_thin-th post-burn state"""
+    t0 = time.time()
+    specs = sampler.specs
+    state = sampler.state
+    state.set_phase(specs)
+    sampler.clear_saved()
+
     # Run MCMC
     for it in range(specs.n_draws):
         if it == (specs.n_adapt):
@@ -1267,23 +1559,64 @@ def bppr(X, y, n_ridge_mean=10.0, n_ridge_max=None, n_act_max=None,
 
         if it == (specs.n_pre):
             state.phase = 'post-burn'
-            
+
         # Update the state
-        state.update(data, prior, specs)
-        
+        state.update(sampler.data, sampler.prior, specs)
+
         if state.phase == 'post-burn' and ((it-specs.n_burn) % specs.n_thin == 0):
             # Write to samples
-            samples.writeState(state)
-            state.idx += 1
-            
+            sampler.save()
+
         if not silent and it % 500 == 0:
             print('\rBayesPPR MCMC {:.1%} Complete'.format(it / specs.n_draws), end='')
 
     t1 = time.time()
     if not silent:
-        print('\rBayesPPR MCMC Complete. Time: {:f} seconds.'.format(t1 - t0))    
-    
-    model = bpprModel(data, prior, specs, samples)
-    
-    return model
+        print('\rBayesPPR MCMC Complete. Time: {:f} seconds.'.format(t1 - t0))
+    return
 
+
+def bppr_resume(model, y=None, n_post=1000, n_burn=0, n_adapt=0, n_thin=1, silent=True, append=False):
+    """Continue a BayesPPR chain from where model left off, optionally with a new response y.
+
+    If the model was fitted with keep_sampler=True, its live chain (model.sampler) is continued
+    directly, with its adapted proposal weights; the returned model carries the same sampler, so
+    this also advances the sampler seen by model. Otherwise the chain is rebuilt from the last draw.
+    With append=True the new draws are appended to those of model."""
+    old_specs = model.specs
+    specs = bpprSpecs(n_post, n_burn, n_adapt, n_thin, model.w_n_act, model.w_feat,
+                      old_specs.adapt_act_feat, None)
+    specs.proj_dir_prop_prec = old_specs.proj_dir_prop_prec
+    if model.sampler is not None:
+        sampler = model.sampler
+        specs.calibrate(sampler.data, sampler.prior)
+        sampler.specs = specs
+        if y is not None:
+            sampler.set_y(y)
+    else:
+        data = bpprData(model.data.X, model.data.y if y is None else y)
+        prior = copy.copy(model.prior)
+        data.summarize(prior)
+        specs.calibrate(data, prior)
+        state = bpprState(data, prior, specs)
+        state.load_draw(data, prior, model.samples.draw(model.specs.n_keep - 1), model.w_n_act, model.w_feat)
+        sampler = bpprSampler(data, prior, specs, state)
+    _run_chain(sampler, silent)
+    new = sampler.to_model()
+    if model.sampler is not None:
+        new.sampler = sampler
+    if append:
+        new = _append_models(model, new)
+    return new
+
+
+def _append_models(old, new):
+    """new with the draws of old prepended"""
+    s_old, s_new = old.samples, new.samples
+    for f in ['n_ridge', 'n_act', 'feat', 'proj_dir', 'knots', 'coefs', 's2', 'var_coefs', 'basis_mn']:
+        a, b = getattr(s_old, f, None), getattr(s_new, f, None)
+        if a is not None and b is not None:
+            setattr(s_new, f, np.concatenate([a, b], axis=0))
+    s_new.ridge_type = list(s_old.ridge_type) + list(s_new.ridge_type)
+    new.specs.n_keep = old.specs.n_keep + new.specs.n_keep
+    return new
