@@ -284,3 +284,45 @@ def test_new_move_options_are_validated():
         pb.bppr_sampler(X, y, p_local=-0.1)
     with pytest.raises(AssertionError):
         pb.bppr_sampler(X, y, feat_sd=0)
+
+
+# --------------------------------------------------------------------------- #
+# Guard against non-positive sse on near-exact fits
+# --------------------------------------------------------------------------- #
+
+def test_get_sse_bound_replaces_cancellation():
+    assert pb.get_sse(10.0, 0.9, 6.0) == 10.0 - 0.9 * 6.0
+    ssy, c = 6.2, 1 - 1e-15
+    qf = ssy * (1 + 4e-15)  # a few rounding errors above ssy
+    assert ssy - c * qf < 0
+    assert pb.get_sse(ssy, c, qf) == (1 - c) * ssy > 0
+
+
+def test_log_ml_ratio_rejects_non_positive_sse():
+    X, y = make_data()
+    s = pb.bppr_sampler(X, y)
+    assert s.prior.log_ml_ratio(0.0, 1.0, 80) == -np.inf
+    assert s.prior.log_ml_ratio(-1e-15, 1.0, 80) == -np.inf
+    assert s.prior.log_ml_ratio(2.0, 1.0, 80) == pytest.approx(-40 * np.log(2))
+    s = pb.bppr_sampler(X, y, s2_shape=1.0, s2_rate=0.0)
+    assert s.prior.log_ml_ratio(0.0, 1.0, 80) == -np.inf
+
+
+def test_zero_sse_keeps_s2():
+    X, y = make_data()
+    s = pb.bppr_sampler(X, y, s2_init=0.37)
+    s.state.sse = 0.0
+    s.state.sampleSDResid(s.data, s.prior)
+    assert s.s2() == 0.37
+
+
+def test_exact_fit_stays_finite():
+    # A noise-free response is fitted almost exactly; sse must stay positive and s2 finite
+    # (formerly sse could go negative, s2 NaN and the chain freeze).
+    X, y = make_data()
+    np.random.seed(12)
+    s = pb.bppr_sampler(X, X[:, 0] - X[:, 0].mean(), intercept=False, n_ridge_mean=0.5)
+    for _ in range(200):
+        s.step(1)
+        assert s.state.sse > 0
+        assert np.isfinite(s.s2()) and s.s2() > 0

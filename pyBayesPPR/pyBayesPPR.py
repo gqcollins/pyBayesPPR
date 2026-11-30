@@ -231,6 +231,15 @@ def get_log_mh_bd(n_ridge_prop, n_quant_prop, n_ridge_max):
 
     return alpha0
 
+def get_sse(ssy, c_var_coefs, qf):
+    """Residual sum of squares under the Zellner-Siow prior, ssy - c qf. Because qf <= ssy (a
+    projection) and 0 <= c <= 1, sse = (1 - c) ssy + c (ssy - qf) >= (1 - c) ssy. The subtraction
+    loses all its digits when the fit is nearly exact and c is nearly 1, and can then come out
+    negative (NaN s2, a frozen chain); the bound, computed without cancellation, is used instead.
+    In exact arithmetic the bound never binds, so draws are otherwise unchanged."""
+    return max(ssy - c_var_coefs * qf, (1 - c_var_coefs) * ssy)
+
+
 class qf_info:
     def __init__(self, BtB, Bty, intercept=True):
         """Get the quadratic form y'B solve(B'B) B'y, as well as least squares coefs and cholesky of B'B.
@@ -353,11 +362,17 @@ class bpprPrior:
 
     def log_ml_ratio(self, sse_prop, sse, n):
         """Log ratio of marginal likelihoods (coefficients and, unless fixed, the residual variance
-        integrated out) between residual sums of squares sse_prop and sse"""
+        integrated out) between residual sums of squares sse_prop and sse. -inf (reject) when an
+        argument of the logs is not positive (sse = 0, which only rounding can give), rather than an
+        infinite or NaN ratio."""
         if self.s2_fixed is not None:
             return -(sse_prop - sse) / (2 * self.s2_fixed)
         if self.jeffreys:
+            if not (sse_prop > 0 and sse > 0):
+                return -np.inf
             return -n/2 * (np.log(sse_prop) - np.log(sse))
+        if not (self.s2_rate + sse_prop/2 > 0 and self.s2_rate + sse/2 > 0):
+            return -np.inf
         return -(n/2 + self.s2_shape) * (np.log(self.s2_rate + sse_prop/2) - np.log(self.s2_rate + sse/2))
 
     def centre(self, B):
@@ -550,7 +565,7 @@ class bpprBirthProposal:
             if self.qf_info.qf < data.ssy:
                 self.log_mh_bd = get_log_mh_bd(self.n_ridge, self.n_quant, prior.n_ridge_max)
 
-                self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
+                self.sse = get_sse(data.ssy, state.c_var_coefs, self.qf_info.qf)
 
                 # Compute the acceptance probability
                 self.log_mh = (
@@ -601,7 +616,7 @@ class bpprDeathProposal:
             if self.qf_info.qf < data.ssy:
                 self.log_mh_bd = get_log_mh_bd(self.n_ridge, self.n_quant, prior.n_ridge_max)
 
-                self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
+                self.sse = get_sse(data.ssy, state.c_var_coefs, self.qf_info.qf)
                 self.n_basis = state.n_basis_ridge[self.idx_ridge + 1]
 
                 # Compute acceptance probability
@@ -684,7 +699,7 @@ class bpprChangeProposal:
         self.log_mh = None
         if self.qf_info.qf is not None:
             if self.qf_info.qf < data.ssy:
-                self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
+                self.sse = get_sse(data.ssy, state.c_var_coefs, self.qf_info.qf)
 
                 # Compute the acceptance probability
                 self.log_mh = prior.log_ml_ratio(self.sse, state.sse, data.n)  # Marginal Likelihood
@@ -823,7 +838,7 @@ class bpprFeatProposal:
         self.qf_info = qf_info(self.BtB, self.Bty, prior.intercept)
         self.log_mh = None
         if self.qf_info.qf is not None and self.qf_info.qf < data.ssy:
-            self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
+            self.sse = get_sse(data.ssy, state.c_var_coefs, self.qf_info.qf)
             self.log_mh = prior.log_ml_ratio(self.sse, state.sse, data.n) + self.log_extra
         return
 
@@ -866,7 +881,7 @@ class bpprState:
                                self.Bty[:self.n_basis_total], prior.intercept)
         self.qf_info.get_inv_chol()
 
-        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        self.sse = get_sse(data.ssy, self.c_var_coefs, self.qf_info.qf)
         self.log_mh_bd = 0.0
         self.log_mh_act_feat = 0.0
         self.n_prop = 0
@@ -902,7 +917,7 @@ class bpprState:
         K = self.n_basis_total
         self.Bty[:K] = self.basis_mat.T @ data.y
         self.qf_info.update_y(self.Bty[:K])
-        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        self.sse = get_sse(data.ssy, self.c_var_coefs, self.qf_info.qf)
         return
 
     def load_draw(self, data, prior, draw, w_n_act=None, w_feat=None):
@@ -951,7 +966,7 @@ class bpprState:
         self.qf_info = qf_info(self.BtB[:K, :K], self.Bty[:K], prior.intercept)
         assert self.qf_info.qf is not None, 'the basis of the saved draw is singular or badly conditioned'
         self.qf_info.get_inv_chol()
-        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        self.sse = get_sse(data.ssy, self.c_var_coefs, self.qf_info.qf)
         self.log_mh_bd = get_log_mh_bd(self.n_ridge, self.n_quant, prior.n_ridge_max) if self.n_ridge > 0 else 0.0
         if w_n_act is not None:
             self.w_n_act = np.asarray(w_n_act, dtype=float).copy()
@@ -1096,12 +1111,17 @@ class bpprState:
         return
     
     def sampleSDResid(self, data, prior):
+        """The draw is skipped, keeping s2, when the inverse-gamma rate is not positive (sse = 0:
+        y is fitted exactly, or is zero)"""
         if prior.s2_fixed is not None:
             self.s2 = prior.s2_fixed
         elif prior.jeffreys:
-            self.s2 = 1/np.random.gamma(data.n/2, 2/self.sse)
+            if self.sse > 0 and np.isfinite(self.sse):
+                self.s2 = 1/np.random.gamma(data.n/2, 2/self.sse)
         else:
-            self.s2 = 1/np.random.gamma(prior.s2_shape + data.n/2, 1/(prior.s2_rate + self.sse/2))
+            rate = prior.s2_rate + self.sse/2
+            if rate > 0 and np.isfinite(rate):
+                self.s2 = 1/np.random.gamma(prior.s2_shape + data.n/2, 1/rate)
         return
     
     def sampleCoefs(self):
@@ -1118,7 +1138,7 @@ class bpprState:
                                            1 / (prior.scale_var_coefs + qf/(2*self.s2))
                                            )
         self.c_var_coefs = self.var_coefs / (self.var_coefs + 1)
-        self.sse = data.ssy - self.c_var_coefs * self.qf_info.qf
+        self.sse = get_sse(data.ssy, self.c_var_coefs, self.qf_info.qf)
         return
     
     def update(self, data, prior, specs, sample_params=None):
