@@ -199,3 +199,25 @@ def test_qf_info_ill_conditioned_returns_none():
     info = qf_info(BtB, Bty)
     assert info.dim is None
     assert info.qf is None
+
+
+def test_qf_info_nearly_collinear_rejected():
+    # Nearly collinear columns (scaled condition number above 1e6) are rejected, though the
+    # Cholesky factorisation succeeds.
+    rng = np.random.RandomState(10)
+    x = rng.normal(size=50)
+    B = np.column_stack([np.ones(50), x, x + 1e-8 * rng.normal(size=50)])
+    info = qf_info(B.T @ B, B.T @ rng.normal(size=50))
+    assert info.qf is None
+
+
+def test_qf_info_badly_scaled_columns_accepted():
+    # The check is scale-invariant: well-conditioned columns of very different size pass (the
+    # old Cholesky-diagonal ratio test rejected diag([1, 1e8])).
+    rng = np.random.RandomState(11)
+    B = rng.normal(size=(40, 3)) * np.array([1, 1e4, 1e-3])
+    Bty = B.T @ rng.normal(size=40)
+    info = qf_info(B.T @ B, Bty)
+    assert info.qf is not None
+    np.testing.assert_allclose(info.ls_est, np.linalg.solve(B.T @ B, Bty), rtol=1e-6)
+    assert qf_info(np.diag([1.0, 1e8]), np.ones(2)).qf is not None

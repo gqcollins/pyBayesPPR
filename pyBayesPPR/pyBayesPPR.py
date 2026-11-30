@@ -234,8 +234,17 @@ def get_log_mh_bd(n_ridge_prop, n_quant_prop, n_ridge_max):
 class qf_info:
     def __init__(self, BtB, Bty, intercept=True):
         """Get the quadratic form y'B solve(B'B) B'y, as well as least squares coefs and cholesky of B'B.
-        qf is None if B'B is singular or badly conditioned. With an intercept, the first pivot (the
-        intercept's) is left out of the conditioning check. An empty basis is the zero model."""
+        qf is None if B'B is singular or badly conditioned. An empty basis is the zero model.
+
+        A basis is rejected when its columns are nearly collinear: when the condition number of B
+        with unit columns, estimated by 1 / rcond of R diag(1 / sqrt(diag(B'B))), exceeds maxcond.
+        The test is scale-invariant, so columns of very different size (the intercept against a
+        ReLU ridge) are not mistaken for collinear ones, and a nearly collinear set cannot pass on
+        its pivots alone, as it could under the old ratio of Cholesky diagonal entries. Beyond
+        maxcond = 1e6 (1e12 for B'B) the normal equations lose most of their digits, and qf can
+        exceed y'y. intercept is kept for the callers' signature; the scaling makes the intercept
+        need no special treatment."""
+        maxcond = 1e6
         self.dim = None
         self.chol = None
         self.ls_est = None
@@ -254,9 +263,12 @@ class qf_info:
             return
         d = np.diag(chol_BtB)
         dim = len(d)
+        if not np.all(np.isfinite(chol_BtB)) or np.any(d <= 0):
+            return
         if dim > 1:
-            d_check = d[1:] if intercept else d
-            if np.max(d_check) / np.min(d) > 1e3:
+            scaled = chol_BtB / np.sqrt(np.diag(BtB))[None, :]
+            rc, info = sp.linalg.lapack.dtrcon(scaled, norm='1', uplo='U', diag='N')
+            if info != 0 or not rc > 1 / maxcond:
                 return
         
         self.dim = dim
@@ -408,6 +420,12 @@ class bpprData:
             
 
 class bpprSpecs:
+    # Optional extra moves (bpprState.update); the defaults leave the sampler unchanged
+    p_local = 0.0      # probability that a change move is local (bpprChangeProposal)
+    local_width = 0.05 # half-width of a local knot move, as a fraction of the knot's prior range
+    p_feat = 0.0       # probability of an add/drop-input move (bpprFeatProposal)
+    feat_sd = 0.1      # sd of the new input's direction component in an add
+
     def __init__(self, n_post, n_burn, n_adapt, n_thin,
                  w_n_act, w_feat, adapt_act_feat, scale_proj_dir_prop
                  ):
@@ -602,15 +620,24 @@ class bpprDeathProposal:
     
     
 class bpprChangeProposal:
-    def __init__(self, state, data, prior, specs):
+    def __init__(self, state, data, prior, specs, local=False):
+        """local=True: keep the direction and move the first knot by a uniform step of at most
+        specs.local_width times the width of its prior range, rejecting steps that leave the range.
+        The step is symmetric and the knot's prior is uniform on that range, so the acceptance
+        ratio is the likelihood ratio, as for the ordinary change move."""
         self.idx_ridge = np.random.choice(state.idx_ridge_quant) # Which ridge function should we change?
-        
+
         self.n_act = state.n_act[self.idx_ridge].copy()
         self.feat = state.feat[self.idx_ridge][:self.n_act].copy()
         proj_dir_curr = state.proj_dir[self.idx_ridge][:self.n_act].copy()
-        
+
         # Get proposed direction
-        if state.n_act[self.idx_ridge] == 1:
+        if local:
+            if state.ridge_type[self.idx_ridge] != 'cont':
+                self.ridge_basis = None  # nothing to move
+                return
+            self.proj_dir = proj_dir_curr
+        elif state.n_act[self.idx_ridge] == 1:
             self.proj_dir = np.random.choice([-1, 1], 1)
         else:
             self.proj_dir = rps(proj_dir_curr, specs.proj_dir_prop_prec)
@@ -620,7 +647,13 @@ class bpprChangeProposal:
         if state.ridge_type[self.idx_ridge] == 'cont':  # Are any variables continuous for this ridge function?
             max_knot0 = np.quantile(self.proj, prior.p_dat_max)
             rg_knot0 = (max_knot0 - np.min(self.proj)) / prior.prob_relu
-            knot0 = max_knot0 - rg_knot0 * np.random.uniform()
+            if local:
+                knot0 = state.knots[self.idx_ridge, 0] + specs.local_width * rg_knot0 * (2 * np.random.uniform() - 1)
+                if knot0 > max_knot0 or knot0 < max_knot0 - rg_knot0:
+                    self.ridge_basis = None
+                    return
+            else:
+                knot0 = max_knot0 - rg_knot0 * np.random.uniform()
             self.knots = np.append([knot0], np.quantile(self.proj[self.proj > knot0], prior.knot_quants))  # Get proposed knots
             if len(np.unique(self.knots)) < len(self.knots): # duplicates
                 self.ridge_basis = None
@@ -656,8 +689,145 @@ class bpprChangeProposal:
                 # Compute the acceptance probability
                 self.log_mh = prior.log_ml_ratio(self.sse, state.sse, data.n)  # Marginal Likelihood
         return
-    
-    
+
+
+def _trunc_normal(s):
+    """N(0, s^2) truncated to (-1, 1), by rejection (s is small)"""
+    u = 1.0
+    while abs(u) >= 1:
+        u = s * np.random.normal()
+    return u
+
+
+def _log_trunc_normal(u, s):
+    z = stats.norm.cdf(1 / s) - stats.norm.cdf(-1 / s)
+    return -0.5 * (u / s)**2 - np.log(s) - 0.5 * np.log(2 * np.pi) - np.log(z)
+
+
+def _log_sphere(k):
+    """log surface area of the unit sphere S^k in R^(k+1); |S^0| = 2"""
+    return np.log(2) + (k + 1) / 2 * np.log(np.pi) - sp.special.gammaln((k + 1) / 2)
+
+
+class bpprFeatProposal:
+    """Reversible-jump move that adds one input to a ridge function or drops one, keeping the ridge
+    (bpprState.update with specs.p_feat > 0).
+
+    Add (m -> m+1 active inputs): pick a ridge uniformly among those that may grow (E_add of them)
+    and a new input uniformly among the p - m it does not use; draw u from N(0, s_u^2) truncated to
+    (-1, 1); the new direction is (sqrt(1 - u^2) alpha, u), the new input last, then the inputs are
+    sorted. Drop (the reverse): pick a ridge uniformly among those with m+1 >= 2 inputs (E_drop of
+    them) and one of its inputs uniformly; u is that input's component and the rest is
+    renormalised. The first knot keeps its relative position in its prior range,
+    knot0 = max_knot0 - v rg, a map whose Jacobian cancels the change in the knot's uniform prior
+    density; the later knots are quantiles of the projection, as always. The number of spline
+    columns, and so the Zellner-Siow factor, is unchanged.
+
+    With BayesPPR's prior (number of inputs uniform on 1..n_act_max, inputs a uniform subset,
+    direction uniform on the sphere) the log acceptance ratio of an add is
+      dll + log C(p,m) - log C(p,m+1) + log|S^(m-1)| - log|S^m|
+          + log E_add(x) - log E_drop(x') + log(p - m) - log(m + 1)
+          - log q(u) + (m - 2)/2 log(1 - u^2)
+    (the last term is the Jacobian of (alpha, u) -> alpha' on spheres), and that of a drop is minus
+    the same expression for the reverse add. Only continuous ridges and inputs take part, and m + 1
+    may reach n_act_max only when n_act_max = p: the birth move treats the inputs of a ridge with
+    n_act_max < p inputs as drawn from its adaptive proposal, not uniformly, so that prior is not
+    the one above."""
+    def __init__(self, state, data, prior, specs, add):
+        self.add = add
+        self.valid = False
+        p = data.p
+        if np.any(data.feat_type != 'cont'):
+            return
+        cap = prior.n_act_max
+        if cap < p:
+            cap -= 1  # see the class docstring
+        q = [j for j in state.idx_ridge_quant if state.ridge_type[j] == 'cont']
+        grow = [j for j in q if state.n_act[j] < cap]
+        shrink = [j for j in q if 2 <= state.n_act[j] <= cap]
+        su = specs.feat_sd
+        if add:
+            if len(grow) == 0:
+                return
+            k = grow[np.random.randint(len(grow))]
+            m = int(state.n_act[k])
+            f0 = state.feat[k, :m].copy()
+            a0 = state.proj_dir[k, :m].copy()
+            free = np.setdiff1d(np.arange(p), f0)
+            j = free[np.random.randint(len(free))]
+            u = _trunc_normal(su)
+            f1 = np.append(f0, j)
+            a1 = np.append(np.sqrt(1 - u**2) * a0, u)
+            o = np.argsort(f1, kind='stable')
+            f1, a1 = f1[o], a1[o]
+            e_add = len(grow)
+            e_drop = len(shrink) + (k not in shrink)  # ridges that may shrink after the move
+        else:
+            if len(shrink) == 0:
+                return
+            k = shrink[np.random.randint(len(shrink))]
+            m = int(state.n_act[k]) - 1  # inputs after the drop
+            f1 = state.feat[k, :m + 1].copy()
+            a1 = state.proj_dir[k, :m + 1].copy()
+            i = np.random.randint(m + 1)
+            j = f1[i]
+            u = a1[i]
+            if abs(u) >= 1:
+                return
+            f0 = np.delete(f1, i)
+            a0 = np.delete(a1, i) / np.sqrt(1 - u**2)
+            if m == 1:
+                a0 = np.sign(a0)  # exact +-1 on S^0
+            e_drop = len(shrink)
+            e_add = len(grow) + (k not in grow)  # ridges that may grow after the move (k always may)
+        # log acceptance of the add x(f0, a0) -> x'(f1, a1), less dll
+        lx = (lchoose(p, m) - lchoose(p, m + 1) + _log_sphere(m - 1) - _log_sphere(m)
+              + np.log(e_add) - np.log(e_drop) + np.log(p - m) - np.log(m + 1)
+              - _log_trunc_normal(u, su) + (m - 2) / 2 * np.log(1 - u**2))
+        if add:
+            self.feat, self.proj_dir, self.n_act, self.log_extra = f1, a1, m + 1, lx
+            fold, aold, fnew, anew = f0, a0, f1, a1
+        else:
+            self.feat, self.proj_dir, self.n_act, self.log_extra = f0, a0, m, -lx
+            fold, aold, fnew, anew = f1, a1, f0, a0
+        self.idx_ridge = k
+        self.new_feat = j
+
+        # first knot at the same relative position in its prior range
+        pold = data.X_st[:, fold] @ aold
+        mk0 = np.quantile(pold, prior.p_dat_max)
+        rg0 = (mk0 - np.min(pold)) / prior.prob_relu
+        v = (mk0 - state.knots[k, 0]) / rg0
+        proj = data.X_st[:, fnew] @ anew
+        mk1 = np.quantile(proj, prior.p_dat_max)
+        rg1 = (mk1 - np.min(proj)) / prior.prob_relu
+        knot0 = mk1 - v * rg1
+        self.knots = np.append([knot0], np.quantile(proj[proj > knot0], prior.knot_quants))
+        if len(np.unique(self.knots)) < len(self.knots):
+            return
+        self.ridge_basis, self.basis_mn = prior.centre(get_mns_basis(proj, self.knots))
+        bi = state.basis_idx[k + 1]
+        K = state.n_basis_total
+        PtP = self.ridge_basis.T @ self.ridge_basis
+        BtP = state.basis_mat.T @ self.ridge_basis
+        self.BtB = state.BtB[:K, :K].copy()
+        self.BtB[bi, :] = BtP.T
+        self.BtB[:, bi] = BtP
+        self.BtB[bi, bi] = PtP
+        self.Bty = state.Bty[:K].copy()
+        self.Bty[bi] = self.ridge_basis.T @ data.y
+        self.valid = True
+        return
+
+    def get_log_mh(self, state, data, prior):
+        self.qf_info = qf_info(self.BtB, self.Bty, prior.intercept)
+        self.log_mh = None
+        if self.qf_info.qf is not None and self.qf_info.qf < data.ssy:
+            self.sse = data.ssy - state.c_var_coefs * self.qf_info.qf
+            self.log_mh = prior.log_ml_ratio(self.sse, state.sse, data.n) + self.log_extra
+        return
+
+
 class bpprState:
     def __init__(self, data, prior, specs, s2_init=1.0):
         n_int = 1 if prior.intercept else 0
@@ -880,6 +1050,35 @@ class bpprState:
         self.log_mh_bd = prop.log_mh_bd
         return
     
+    def acceptFeat(self, prop, adapt_act_feat):
+        """Install an add-input or drop-input move (bpprFeatProposal)"""
+        k = prop.idx_ridge
+        m0 = self.n_act[k]
+        self.n_act[k] = prop.n_act
+        self.feat[k, :] = 0
+        self.feat[k, :prop.n_act] = prop.feat
+        self.proj_dir[k, :] = 0
+        self.proj_dir[k, :prop.n_act] = prop.proj_dir
+        self.knots[k, :] = prop.knots
+        if prop.basis_mn is not None:
+            self.basis_mn[k, :len(prop.basis_mn)] = prop.basis_mn
+        K = self.n_basis_total
+        self.BtB[:K, :K] = prop.BtB
+        self.Bty[:K] = prop.Bty
+        self.basis_mat[:, self.basis_idx[k + 1]] = prop.ridge_basis
+        if adapt_act_feat:
+            # the weights count the inputs of the current ridges
+            self.w_n_act[m0 - 1] -= 1
+            self.w_n_act[prop.n_act - 1] += 1
+            self.w_n_act_norm = self.w_n_act / np.sum(self.w_n_act)
+            self.w_feat[prop.new_feat] += 1 if prop.add else -1
+            self.w_feat_norm = self.w_feat / np.sum(self.w_feat)
+        self.qf_info = prop.qf_info
+        if self.phase != 'adapt':
+            self.qf_info.get_inv_chol()
+        self.sse = prop.sse
+        return
+
     def acceptChange(self, prop):
         self.knots[prop.idx_ridge, :] = prop.knots.copy()
         self.proj_dir[prop.idx_ridge, :prop.n_act] = prop.proj_dir.copy()
@@ -927,9 +1126,18 @@ class bpprState:
         of the residual variance, coefficients and their prior variance"""
         if sample_params is None:
             sample_params = self.phase != 'adapt'
-        n_acc = self.n_acc
-        move_type = get_move_type(self.n_ridge, self.n_quant, prior.n_ridge_max)
-        
+        if specs.p_feat > 0 and np.random.uniform() < specs.p_feat:
+            # add or drop one input of a ridge (bpprFeatProposal)
+            prop = bpprFeatProposal(self, data, prior, specs, np.random.uniform() < 0.5)
+            if prop.valid:
+                prop.get_log_mh(self, data, prior)
+                if prop.log_mh is not None and np.log(np.random.uniform()) < prop.log_mh:
+                    self.acceptFeat(prop, specs.adapt_act_feat)
+                    self.n_acc += 1
+            move_type = 'feat'
+        else:
+            move_type = get_move_type(self.n_ridge, self.n_quant, prior.n_ridge_max)
+
         if move_type == 'birth':  
             # Generate birth proposal
             prop = bpprBirthProposal(self, data, prior, specs)
@@ -960,9 +1168,10 @@ class bpprState:
                     self.acceptDeath(prop, specs.adapt_act_feat)
                     self.n_acc += 1
     
-        else:  # Change Step
-            # Generate change proposal
-            prop = bpprChangeProposal(self, data, prior, specs)
+        elif move_type == 'change':  # Change Step
+            # Generate change proposal (local: keep the direction, nudge the first knot)
+            local = specs.p_local > 0 and np.random.uniform() < specs.p_local
+            prop = bpprChangeProposal(self, data, prior, specs, local)
             if prop.ridge_basis is not None:
                 # Calculate log(MH acceptance probability)
                 prop.get_log_mh(self, data, prior)
@@ -1515,11 +1724,24 @@ def bppr_sampler(X, y, n_ridge_mean=10.0, n_ridge_max=None, n_act_max=None,
                  scale_var_coefs=None, n_dat_min=None, scale_proj_dir_prop=None,
                  adapt_act_feat=True, w_n_act=None, w_feat=None, intercept=True,
                  s2_shape=0.0, s2_rate=0.0, s2_fixed=None, s2_init=1.0,
+                 p_local=0.0, local_width=0.05, p_feat=0.0, feat_sd=0.1,
                  n_post=1, n_burn=0, n_adapt=0, n_thin=1):
     """Set up an updatable BayesPPR chain (a bpprSampler) at its initial state, without running it.
     Advance it with step(), replace the response with set_y(), store draws with save() and get a
     bpprModel of the stored draws with to_model(). n_post, n_burn, n_adapt and n_thin are only
-    used by bppr()."""
+    used by bppr().
+
+    Optional extra moves (the defaults, 0, leave the sampler unchanged):
+      p_local      probability that a change move is local: the direction is kept and the first
+                   knot moves by a uniform step of at most local_width (default 0.05) times the
+                   width of its prior range
+      p_feat       probability that an update adds an input to a ridge function or drops one,
+                   keeping the ridge (see bpprFeatProposal)
+      feat_sd      sd of the new input's direction component in an add (default 0.1)"""
+    assert 0 <= p_local <= 1, 'p_local must be in [0, 1]'
+    assert 0 <= p_feat <= 1, 'p_feat must be in [0, 1]'
+    assert local_width > 0, 'local_width must be positive'
+    assert feat_sd > 0, 'feat_sd must be positive'
     # Organize input into data, prior, and specs
     data = bpprData(X, y)
     prior = bpprPrior(n_ridge_mean, n_ridge_max, n_act_max, df_spline,
@@ -1532,6 +1754,8 @@ def bppr_sampler(X, y, n_ridge_mean=10.0, n_ridge_max=None, n_act_max=None,
     data.summarize(prior)
     prior.calibrate(data)
     specs.calibrate(data, prior)
+    specs.p_local, specs.local_width = p_local, local_width
+    specs.p_feat, specs.feat_sd = p_feat, feat_sd
 
     # Initialize the state of the Markov Chain
     state = bpprState(data, prior, specs, s2_init)
@@ -1587,6 +1811,8 @@ def bppr_resume(model, y=None, n_post=1000, n_burn=0, n_adapt=0, n_thin=1, silen
     specs = bpprSpecs(n_post, n_burn, n_adapt, n_thin, model.w_n_act, model.w_feat,
                       old_specs.adapt_act_feat, None)
     specs.proj_dir_prop_prec = old_specs.proj_dir_prop_prec
+    for name in ('p_local', 'local_width', 'p_feat', 'feat_sd'):
+        setattr(specs, name, getattr(old_specs, name))
     if model.sampler is not None:
         sampler = model.sampler
         specs.calibrate(sampler.data, sampler.prior)
