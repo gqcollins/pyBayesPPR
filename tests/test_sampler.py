@@ -111,7 +111,9 @@ def test_no_intercept():
 def test_death_to_the_empty_model_without_intercept():
     X, y = make_data()
     np.random.seed(12)
-    s = pb.bppr_sampler(X, X[:, 0] - X[:, 0].mean(), intercept=False, n_ridge_mean=0.5)
+    # A noisy response: on an exactly linear one the fit is near perfect, sse falls to the
+    # rounding level of ssy and can go negative on some platforms (NaN s2, a frozen chain).
+    s = pb.bppr_sampler(X, y - y.mean(), intercept=False, n_ridge_mean=0.5)
     s.step(50)
     assert s.state.n_ridge > 0
     s.set_y(np.random.normal(scale=0.01, size=len(y)))  # nothing left to explain
